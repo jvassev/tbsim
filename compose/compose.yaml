@@ -1,0 +1,331 @@
+# A four-node Garage cluster on this machine, each node holding 100 TiB that
+# does not exist, behind one Caddy: README.md. Three
+# copies of every block over four nodes, so no node holds all of them.
+#
+#     ./up.sh            start it; ./down.sh stops it
+#
+# The data disks are tbsim mounts, one per node, each made by its own container:
+# FUSE wants /dev/fuse, CAP_SYS_ADMIN and mount propagation, which is what the
+# tbsim* services below are given. The mount is created inside the container
+# and propagates out to .tmp/<node>/data on the host (bind propagation
+# rshared), which is where the node's own container picks it up. The metadata
+# is a plain directory beside it, on the real disk, as on a storage host.
+#
+# Everything is on one network of its own, `tbsim`, and talks to everything
+# else by service name on Garage's own ports: 3900 S3, 3901 RPC, 3903 admin.
+# Plain HTTP throughout -- no TLS anywhere in this stack.
+#
+# Ports, all published on 127.0.0.1 alone:
+#
+#   20213  S3, over all four nodes        <- what a client should use
+#   20960  the admin API, on node1
+#
+#   20371  node1 S3 direct                20617  node1 admin direct
+#   20555  node2 S3 direct                20760  node2 admin direct
+#   20542  node3 S3 direct                20035  node3 admin direct
+#   20543  node4 S3 direct                20036  node4 admin direct
+#
+# The per-node ports are published for when it matters which node answered;
+# the two above them are the stack's front door.
+
+name: garage-tbsim
+
+# One network for the stack and nothing else on it. Named outright, so the
+# nodes and the proxy reach each other at `node1`, `proxy` and so on
+# whatever the project is called.
+networks:
+  tbsim:
+    name: tbsim
+    driver: bridge
+
+# What the four nodes share. Only the volumes and the published ports differ.
+x-node: &node
+  image: ${GARAGE_IMAGE:-dxflrs/garage:v2.6.0}
+  # As the user who owns the tbsim mount and the metadata directory. Without
+  # this the container is root, which FUSE denies unless the mount allows other
+  # users -- it does (up.sh passes -allow-other), but then every file Garage
+  # writes to .tmp/ is root's, and cleaning up wants sudo.
+  user: ${TBSIM_UID:-1000}:${TBSIM_GID:-1000}
+  env_file: config.env
+  networks:
+    - tbsim
+  # Garage's own CLI, over RPC to itself: it needs no shell, which this image
+  # (FROM scratch, the binary alone) does not have.
+  healthcheck:
+    test: ["CMD", "/garage", "-c", "/etc/garage.toml", "status"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 10s
+  # LMDB would rather be closed than killed.
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+# One tbsim per node. Root inside the container, because it mounts: the mount
+# then belongs to root and -allow-other is what lets the node's container, which
+# is you, read it. tbsim is built into the image, from the source beside it
+# (../Dockerfile): the binary, on Alpine with fusermount3.
+x-tbsim: &tbsim
+  image: ${TBSIM_IMAGE:-garage-tbsim-fuse:local}
+  # up.sh builds it on every run, which is cached unless tbsim changed. Nothing
+  # is published: TBSIM_IMAGE points at another one if you have it.
+  build: ..
+  user: "0:0"
+  cap_add:
+    - SYS_ADMIN
+  devices:
+    - /dev/fuse
+  # Ubuntu's docker-default AppArmor profile denies mount outright, whatever the
+  # capabilities say. Docker's default seccomp profile allows it once SYS_ADMIN
+  # is there.
+  security_opt:
+    - apparmor:unconfined
+  networks:
+    - tbsim
+  # The mount, as the kernel in this container sees it. Not whether the cluster
+  # is well: a node waits for this before it starts, so it has to be true
+  # early.
+  healthcheck:
+    test: ["CMD", "sh", "-c", "grep -q ' /data fuse' /proc/self/mounts"]
+    interval: 2s
+    timeout: 5s
+    retries: 30
+    start_period: 2s
+  # Unmounting is what stops tbsim: it logs how many blocks it had to keep for
+  # real and exits.
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+services:
+  tbsim1:
+    <<: *tbsim
+    command: &tbsim-flags
+      - tbsim
+      - -db
+      - /state/tbsim.db
+      - -mount
+      - /data
+      - -capacity
+      # What each mount claims: config.env, or up.sh's --capacity over it.
+      - ${TBSIM_CAPACITY:?config.env sets it, and every script here sources that file}
+      - -block-size
+      # From config.env, the one place it is written: the conf service puts the
+      # same value into garage.toml, which Garage cannot read from here.
+      - ${TBSIM_BLOCK_SIZE:?config.env sets it, and every script here sources that file}
+      - -allow-other
+    volumes: &tbsim1-volumes
+      - ./.tmp/node1/state:/state
+      # rshared, so the mount tbsim makes at /data appears on the host at
+      # .tmp/node1/data, which is the only way node1 can be given it.
+      - type: bind
+        source: ./.tmp/node1/data
+        target: /data
+        bind:
+          propagation: rshared
+
+  tbsim2:
+    <<: *tbsim
+    command: *tbsim-flags
+    volumes:
+      - ./.tmp/node2/state:/state
+      - type: bind
+        source: ./.tmp/node2/data
+        target: /data
+        bind:
+          propagation: rshared
+
+  tbsim3:
+    <<: *tbsim
+    command: *tbsim-flags
+    volumes:
+      - ./.tmp/node3/state:/state
+      - type: bind
+        source: ./.tmp/node3/data
+        target: /data
+        bind:
+          propagation: rshared
+
+  tbsim4:
+    <<: *tbsim
+    command: *tbsim-flags
+    volumes:
+      - ./.tmp/node4/state:/state
+      - type: bind
+        source: ./.tmp/node4/data
+        target: /data
+        bind:
+          propagation: rshared
+
+  # garage.toml's two values, filled in from config.env before any node starts.
+  # Garage reads neither from the environment -- only its secrets and its log
+  # settings come from there -- so without this the block size and the capacity
+  # would be written twice, in config.env and in garage.toml, and kept in step
+  # by hand. It runs once and exits; the nodes wait for it and read what it
+  # wrote, at .tmp/conf/garage.toml.
+  conf:
+    image: alpine:3.22
+    # Not env_file: through compose's interpolation instead, so the environment
+    # wins over config.env. That is what carries up.sh's --capacity into this
+    # file, and not only into the layout.
+    environment:
+      TBSIM_BLOCK_SIZE: ${TBSIM_BLOCK_SIZE:?config.env sets it, and every script here sources that file}
+      TBSIM_CAPACITY: ${TBSIM_CAPACITY:?config.env sets it, and every script here sources that file}
+    # As you, so the file it writes is yours and .tmp needs no sudo to clear.
+    user: ${TBSIM_UID:-1000}:${TBSIM_GID:-1000}
+    volumes:
+      - ./garage.toml:/in/garage.toml:ro
+      - ./.tmp/conf:/conf
+    command:
+      - sh
+      - -ec
+      - |
+        sed -e "s|@BLOCK_SIZE@|$${TBSIM_BLOCK_SIZE}|g" \
+            -e "s|@CAPACITY@|$${TBSIM_CAPACITY}|g" \
+            /in/garage.toml >/conf/garage.toml
+        if grep -qE '@(BLOCK_SIZE|CAPACITY)@' /conf/garage.toml; then
+          echo "garage.toml still has a placeholder in it" >&2
+          exit 1
+        fi
+        echo "garage.toml: block_size $${TBSIM_BLOCK_SIZE}, capacity $${TBSIM_CAPACITY}"
+    restart: "no"
+
+  node1:
+    <<: *node
+    volumes:
+      - ./.tmp/conf/garage.toml:/etc/garage.toml:ro
+      - ./.tmp/node1/meta:/meta
+      # A snapshot of tbsim1's mount as it is now. It cannot be anything else:
+      # mount propagation binds a mount, not a path, so when tbsim1 is replaced
+      # its mount dies with its namespace and no new one can propagate in. The
+      # `restart: true` below is what keeps this honest.
+      - ./.tmp/node1/data:/data/d1
+    ports:
+      - "127.0.0.1:20371:3900"
+      - "127.0.0.1:20617:3903"
+    # The bind of .tmp/node1/data is taken when this container starts, so the
+    # mount has to be there already -- a bind is a moment, not a subscription.
+    # And `restart: true`: when compose replaces tbsim1, it restarts this
+    # container too, which re-binds. Without it Garage keeps a dead FUSE
+    # connection and every block write fails with ENOTCONN (os error 107),
+    # while objects under 3072 bytes go on working because they are inline.
+    depends_on:
+      conf:
+        condition: service_completed_successfully
+      tbsim1:
+        condition: service_healthy
+        restart: true
+
+  node2:
+    <<: *node
+    volumes:
+      - ./.tmp/conf/garage.toml:/etc/garage.toml:ro
+      - ./.tmp/node2/meta:/meta
+      # A snapshot of tbsim2's mount as it is now. It cannot be anything else:
+      # mount propagation binds a mount, not a path, so when tbsim2 is replaced
+      # its mount dies with its namespace and no new one can propagate in. The
+      # `restart: true` below is what keeps this honest.
+      - ./.tmp/node2/data:/data/d1
+    ports:
+      - "127.0.0.1:20555:3900"
+      - "127.0.0.1:20760:3903"
+    # The bind of .tmp/node2/data is taken when this container starts, so the
+    # mount has to be there already -- a bind is a moment, not a subscription.
+    # And `restart: true`: when compose replaces tbsim2, it restarts this
+    # container too, which re-binds. Without it Garage keeps a dead FUSE
+    # connection and every block write fails with ENOTCONN (os error 107),
+    # while objects under 3072 bytes go on working because they are inline.
+    depends_on:
+      conf:
+        condition: service_completed_successfully
+      tbsim2:
+        condition: service_healthy
+        restart: true
+
+  node3:
+    <<: *node
+    volumes:
+      - ./.tmp/conf/garage.toml:/etc/garage.toml:ro
+      - ./.tmp/node3/meta:/meta
+      # A snapshot of tbsim3's mount as it is now. It cannot be anything else:
+      # mount propagation binds a mount, not a path, so when tbsim3 is replaced
+      # its mount dies with its namespace and no new one can propagate in. The
+      # `restart: true` below is what keeps this honest.
+      - ./.tmp/node3/data:/data/d1
+    ports:
+      - "127.0.0.1:20542:3900"
+      - "127.0.0.1:20035:3903"
+    # The bind of .tmp/node3/data is taken when this container starts, so the
+    # mount has to be there already -- a bind is a moment, not a subscription.
+    # And `restart: true`: when compose replaces tbsim3, it restarts this
+    # container too, which re-binds. Without it Garage keeps a dead FUSE
+    # connection and every block write fails with ENOTCONN (os error 107),
+    # while objects under 3072 bytes go on working because they are inline.
+    depends_on:
+      conf:
+        condition: service_completed_successfully
+      tbsim3:
+        condition: service_healthy
+        restart: true
+
+  node4:
+    <<: *node
+    volumes:
+      - ./.tmp/conf/garage.toml:/etc/garage.toml:ro
+      - ./.tmp/node4/meta:/meta
+      # A snapshot of tbsim4's mount as it is now. It cannot be anything else:
+      # mount propagation binds a mount, not a path, so when tbsim4 is replaced
+      # its mount dies with its namespace and no new one can propagate in. The
+      # `restart: true` below is what keeps this honest.
+      - ./.tmp/node4/data:/data/d1
+    ports:
+      - "127.0.0.1:20543:3900"
+      - "127.0.0.1:20036:3903"
+    # The bind of .tmp/node4/data is taken when this container starts, so the
+    # mount has to be there already -- a bind is a moment, not a subscription.
+    # And `restart: true`: when compose replaces tbsim4, it restarts this
+    # container too, which re-binds. Without it Garage keeps a dead FUSE
+    # connection and every block write fails with ENOTCONN (os error 107),
+    # while objects under 3072 bytes go on working because they are inline.
+    depends_on:
+      conf:
+        condition: service_completed_successfully
+      tbsim4:
+        condition: service_healthy
+        restart: true
+
+  # The front door: S3 round-robin over the four nodes, and the admin API on
+  # node1 alone. Caddyfile says why the admin side is pinned and not balanced.
+  proxy:
+    image: caddy:2.11.7-alpine
+    user: ${TBSIM_UID:-1000}:${TBSIM_GID:-1000}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    # Caddy writes nothing (admin off, persist_config off, auto_https off), but
+    # its XDG defaults are the home of the user it runs as, which this user does
+    # not have in the image.
+    environment:
+      XDG_DATA_HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+    networks:
+      - tbsim
+    ports:
+      - "127.0.0.1:20213:3900"
+      - "127.0.0.1:20960:3903"
+    # Caddy's own path, so this says Caddy is up and not that the cluster has
+    # quorum.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:3903/caddy-health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    depends_on:
+      node1:
+        condition: service_started
+      node2:
+        condition: service_started
+      node3:
+        condition: service_started
+      node4:
+        condition: service_started
+    restart: unless-stopped
+

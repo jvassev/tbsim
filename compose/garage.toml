@@ -1,0 +1,56 @@
+# One garage.toml for all four nodes of the compose stack
+# (README.md). Every path is the same inside every
+# container, and `bootstrap_peers` names the nodes by their docker DNS name,
+# so one file serves all four.
+#
+# THIS FILE IS A TEMPLATE. `@BLOCK_SIZE@` and `@CAPACITY@` are filled in at
+# boot, from config.env, by the `conf` service in compose.yaml; the nodes read
+# what it writes, at .tmp/conf/garage.toml, and never this. Garage cannot read
+# either value from the environment -- only its secrets and its log settings
+# come from there -- and config.env is the only place the stack's values are
+# written, so the two are joined here instead of being kept twice.
+#
+# The secrets are not here. GARAGE_RPC_SECRET, GARAGE_ADMIN_TOKEN and
+# GARAGE_METRICS_TOKEN come from config.env, through the environment: Garage
+# refuses a secret file other users can read, and a bind-mounted
+# file on this machine is exactly that.
+#
+# No rpc_public_addr: each node announces the address it finds on the compose
+# network, and the peers below are how they meet.
+
+# Three copies of every block, on four nodes: so no node holds everything, and
+# each of the 256 partitions has its own three of the four. That is what this
+# stack is set up to show -- ./status.sh counts the copies per node.
+replication_factor = 3
+consistency_mode = "consistent"
+
+metadata_dir = "/meta"
+data_dir = [
+  # The tbsim mount. `capacity` is what Garage spreads blocks over the node's
+  # disks by; one disk, so it only has to agree with the layout, which up.sh
+  # assigns from the same TBSIM_CAPACITY.
+  { path = "/data/d1", capacity = "@CAPACITY@" },
+]
+db_engine = "lmdb"
+# TBSIM_BLOCK_SIZE, which tbfill is given as well: they must agree, or a block
+# lands across two of an object's pieces and is stored for real. config.env is
+# where it is written, and says why the size it is.
+block_size = "@BLOCK_SIZE@"
+
+rpc_bind_addr = "[::]:3901"
+# Static node identity: the keys in node-keys/, which up.sh writes into each
+# node's metadata_dir before Garage starts. So these IDs never change and this
+# file never has to be regenerated.
+bootstrap_peers = [
+  "b7ba3413647ca65c08c45c0f6e4be6142e754f452248a344c3cc7ca62b65e2cc@node1:3901",
+  "9d29ae2de121ac76a15ec59055e6f14160eb7f2f903d3d2dfc8cd9b28997b842@node2:3901",
+  "0d6f10fa19d8eeee74c6818fbfaf130da4b5fea957f82e38b00ac11aaaafc842@node3:3901",
+  "2ec59542bc191b0cb699c87b16c2f5c3c1d6e586bc0af52ea6c56f0a7a71b9fa@node4:3901",
+]
+
+[s3_api]
+api_bind_addr = "[::]:3900"
+s3_region = "us-east-1"
+
+[admin]
+api_bind_addr = "[::]:3903"

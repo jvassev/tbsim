@@ -1,0 +1,52 @@
+# The compose stack's front door (README.md, "The proxy"): one S3 endpoint over
+# the four nodes, and one admin endpoint. Plain HTTP -- the whole stack is on
+# one machine, every published port is on 127.0.0.1, and a certificate here
+# would only be a certificate to click through.
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+# ---- S3: all four nodes ----
+#
+# What a client should talk to. Every node answers every request -- a Garage
+# node is a full S3 endpoint and fetches what it does not hold from the others
+# -- so round robin is the whole policy: one name, every node behind it.
+:3900 {
+	log
+
+	# Caddy passes the client's Host header upstream unchanged, which SigV4
+	# needs: the client signed the Host it sent, and Garage checks the
+	# signature against the Host it received. Do not add `header_up Host`.
+	reverse_proxy node1:3900 node2:3900 node3:3900 node4:3900 {
+		lb_policy round_robin
+		# A node that refuses a connection is taken out for 10s and the
+		# request is tried on another, so one node restarting is not an
+		# error a client sees. Passive only: Garage's S3 port has no
+		# unauthenticated path to probe.
+		lb_try_duration 5s
+		fail_duration 10s
+	}
+}
+
+# ---- Admin API: node1 alone ----
+#
+# Pinned on purpose, not balanced. A layout change is staged and then applied
+# on one node, with the next version number; round robin would stage on one node and apply on another, which
+# Garage refuses. Everything else the admin API does is cluster-wide anyway, so
+# one node is no loss.
+:3903 {
+	log
+
+	# Caddy's own, so the container has a health check that does not depend on
+	# the cluster having quorum yet. Garage's admin API uses /v2/*, /health and
+	# /metrics; this path is free.
+	handle /caddy-health {
+		respond 200
+	}
+
+	handle {
+		reverse_proxy node1:3903
+	}
+}
